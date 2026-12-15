@@ -1,0 +1,35 @@
+# Terraform
+terraform/.terraform/
+terraform/terraform.tfstate
+terraform/terraform.tfstate.backup
+terraform/terraform.tfstate.*.backup
+terraform/tfplan
+terraform/.terraform.lock.hcl
+terraform/terraform.tfvars
+terraform/backend.tf
+
+# Keep example
+!terraform/terraform.tfvars.example
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.env
+
+# macOS
+.DS_Store
+._*
+
+# Build artifacts
+*.tar.gz
+terraform/.terraform.tfstate.lock.info
+
+# Sample release hygiene
+.state/
+config.env
+tests/out/
+.pytest_cache/
+notes/
+.superpowers/
+.forge/

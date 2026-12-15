@@ -1,0 +1,221 @@
+THREAT MODEL AND SECRETS AND SIGN-IN (changed after the first Slingshot scan, 2026-12-11)
+- The first Slingshot scan (BBR rubric) reported two further high findings:
+  (1) the admin password and the Cognito client secret were plaintext container
+  environment variables; (2) the portal has its own login (register, master
+  admin password, self-signed JWT) next to Amazon Cognito.
+- (1) fixed: the three secrets (admin password, JWT signing key, Cognito client
+  secret) are SSM SecureString parameters under the customer managed key and are
+  injected with the ECS "secrets" setting (terraform/secrets.tf, ecs.tf). The
+  task execution role may read exactly these parameters. They remain in the
+  Terraform state.
+- Found while fixing it, not reported by the scanner: Terraform never set
+  JWT_SECRET, so the service signed sessions with a default value that is in
+  the public source. Reproduced on the code of commit c939169 with a local test
+  (no AWS): a token signed with that default was accepted as "admin" on an
+  administrator route once the admin user existed (it is created at the first
+  administrator login). Fixed: the key is random (Terraform) or random per
+  process, there is no default; the master password has no default either, and an
+  empty one switches the master login off. The name "admin" can no longer be
+  registered (before, a user could register it first and the first
+  administrator login would have kept that user's password hash).
+- Two medium rubric findings of the same scan were fixed as well: the Spark node
+  group no longer gets the account-wide AmazonS3ReadOnlyAccess policy (it reads
+  the datasets bucket and the public NYC taxi bucket only, terraform/eks.tf), and the
+  temporary build host's ECR write actions are limited to the provisioning
+  repository (scripts/deploy.sh; ecr:GetAuthorizationToken cannot be limited).
+- (2) not removed: the custom login keeps the workshop and the blog working
+  without identity setup. README, section Security, says so and points to
+  Amazon Cognito. Expect the scanner to report it again; it is accepted for a
+  non-production sample.
+
+STATIC ANALYSIS NOTES
+Multi-tenant OpenClaw + Hermes agent platform on Amazon ECS Fargate (sample)
+
+WHAT THIS IS
+Sample code that accompanies an AWS blog post and a workshop. It is NOT
+production ready and is meant for a sandbox AWS account. The person who deploys
+it runs every script; nothing runs on its own and nothing is sent anywhere
+except to the AWS APIs of the account and Region you choose.
+
+WHO RUNS WHAT
+- terraform / scripts/deploy-infra.sh : your workstation or cloud IDE, with your
+  AWS credentials. Creates VPC, ECS, EFS, ALB, CloudFront, Cognito, DynamoDB,
+  EKS, IAM roles, SSM parameters and S3 buckets in your account.
+- scripts/deploy.sh : starts one temporary EC2 instance (SSM only, no public
+  IP, no SSH key), builds the provisioning image, writes agent configuration to
+  EFS, then terminates the instance.
+- The agents (OpenClaw, Hermes) run as Fargate tasks and call Amazon Bedrock.
+
+ASSETS AND TRUST BOUNDARIES
+- Tenant data: agent workspace and memory on EFS (one access point per tenant
+  and agent, own path and uid/gid), conversation content sent to Bedrock.
+- Credentials: admin password (terraform variable), per-slot gateway token,
+  Cognito client secret (stored as SecureString in SSM Parameter Store).
+- Boundaries: CloudFront (public) -> VPC origin -> internal ALB -> Fargate
+  tasks in private subnets. Tenants are separated by ECS service, security
+  group, EFS access point and ALB path rule. This is NOT a hard boundary
+  against a hostile tenant: an agent executes code, and the Hermes container
+  grants passwordless sudo to its own user inside the container.
+
+KNOWN TRADE-OFFS (by design, for a workshop)
+1. The admin password is passed to the provisioning task as a plain environment
+   variable (terraform/ecs.tf). Use AWS Secrets Manager before real use.
+2. The portal shows each user their gateway token (also the Hermes Web UI
+   password). Anyone who can reach the URL and sign in can read their own token.
+3. OpenClaw runs with dangerouslyDisableDeviceAuth and
+   dangerouslyAllowHostHeaderOriginFallback so that its Control UI works behind
+   CloudFront and the ALB. Access is protected by the gateway token only.
+4. CloudFront uses the default *.cloudfront.net certificate, so the minimum
+   viewer TLS version cannot be raised without a custom domain.
+5. The ALB listener is HTTP because it is internal and only reachable through
+   the CloudFront VPC origin.
+6. Task roles allow bedrock:InvokeModel* and the build role is broad enough to
+   create and destroy the stack. Narrow them before reuse.
+7. Container images are third-party (OpenClaw, Hermes). The scripts patch files
+   inside the Hermes image at start-up (auxiliary_client.py and the Web UI
+   server.py) and download the Hermes Web UI source from GitHub at a pinned
+   tag. Versions are pinned; updating them needs a re-test.
+
+FIXED AFTER STATIC ANALYSIS
+- Provisioning container now runs as a non-root user.
+- Static file route in the provisioning service no longer allows paths outside
+  the static directory (resolved path must stay under it).
+- Wildcard CORS removed (page and API are same-origin; bearer-token auth).
+- ECR scan on push enabled; DynamoDB tables use server-side encryption and
+  point-in-time recovery.
+- deploy.sh no longer prints the admin password; batch-provision.sh no longer
+  has a default password and validates its count argument.
+
+STATIC ANALYSIS NOTES
+Run on the exported tree (git archive). Tools: Bandit and Semgrep (rules
+p/default, p/python) in a Python 3.13 virtual environment, Checkov, ShellCheck.
+Semgrep parses shell scripts only in part, so a clean result there says little
+about scripts/*.sh. No finding was silenced with nosec/nosemgrep.
+
+Bandit B105 (provisioning/app/routers/tenants.py): the string '' is an empty
+  placeholder for "no password assigned", not a credential.
+HOLMES SCAN 1 (scan id 8515b00a-6186-4172-bc74-78e7a121ac74, commit d40442b,
+HolmesContentSecurityReviewBaselinePolicy v3): 47 findings (37 high, 9 medium,
+1 low). What was done with each, after which the tree was changed (the next scan
+is of the new commit):
+Fixed in code or configuration:
+  Semgrep insecure-innerhtml / insecure-document-method (provisioning/static/
+    assets/app.js, 18 high): the page built its HTML from strings, and a user
+    name chosen at registration was shown to the administrator that way (stored
+    XSS). The page now builds DOM nodes with textContent, links are limited to
+    http(s) or same-origin paths, and CSV cells that start with = + - @ are
+    quoted. Checked in a headless browser against a mocked API: a user name of
+    <img onerror=...> is shown as text and does not run, a javascript: link is
+    neutralised, the CSV download works.
+  Semgrep jquery-insecure-selector (app.js): the helper named $ was renamed.
+  CKV_AWS_119, CKV_AWS_184, CKV_AWS_136, CKV_AWS_337 and Semgrep
+    aws-dynamodb-table-unencrypted (storage.tf, ecs.tf, cognito.tf): one
+    customer managed KMS key with rotation (kms.tf) now encrypts the two
+    DynamoDB tables, the EFS file system, the ECR repository and the Cognito
+    client secret in SSM. The provisioning task role was given the key for
+    DynamoDB.
+  CKV_AWS_338 (storage.tf): log retention is 365 days.
+  CKV_AWS_130 (main.tf): the public subnets no longer assign a public IP; they
+    only hold the NAT gateway, which has its own Elastic IP.
+  CKV_AWS_330 (storage.tf): the "shared" EFS access point was not used by
+    anything and was removed.
+  CKV_AWS_305, CKV_AWS_86 (cloudfront.tf): default root object set to
+    index.html (the portal serves it); CloudFront standard logging to a new S3
+    bucket (private, versioned, AES256, 90-day expiry, logs its own access).
+  CKV_AWS_355 and the IAM statements behind it (security.tf, four policies):
+    S3 read is limited to the project datasets bucket and the public NYC taxi
+    bucket (s3:ListAllMyBuckets stays on "*": it cannot be limited, and the
+    workshop uses "aws s3 ls" to find the bucket). The EKS statements are
+    limited to this account and Region, EC2 create actions to VPC and security
+    group ARNs, and iam:PassRole may only pass a role to eks.amazonaws.com.
+  ALB: drop_invalid_header_fields is on.
+Not fixed, with the reason:
+  CKV_AWS_174 and Semgrep aws-insecure-cloudfront-distribution-tls-version
+    (cloudfront.tf): the distribution uses the default CloudFront certificate
+    (no custom domain). Measured on 2026-12-07 in a real account: creating a
+    distribution with CloudFrontDefaultCertificate=true and MinimumProtocolVersion
+    TLSv1.2_2021 returned success, but the stored configuration says
+    MinimumProtocolVersion TLSv1; the setting is ignored with the default
+    certificate. A custom domain and ACM certificate are needed to raise it.
+    The probe distribution was disabled and deleted.
+  CKV_AWS_2 and Semgrep insecure-load-balancer-tls-version (alb.tf): the ALB is
+    internal and sits behind a CloudFront VPC origin on HTTP. The ELB
+    documentation says "When you create a secure listener, you must specify a
+    security policy and a certificate"; a public certificate needs a domain name
+    that you own, which this sample does not require. Viewers always use HTTPS
+    to CloudFront (redirect-to-https).
+  CKV_AWS_150 (alb.tf): ALB deletion protection is a variable
+    (alb_deletion_protection, default false). The Workshop Studio stack runs
+    terraform destroy when the stack is deleted, and destroy fails on a load
+    balancer with deletion protection, which would leave the stack behind.
+    Turn it on if you keep the stack.
+  Semgrep no-iam-data-exfiltration (2) and no-iam-resource-exposure (2,
+    security.tf, medium): the S3 read statements are already limited to two
+    buckets (the rule does not read the interpolated ARNs); the EC2
+    Authorize*Ingress/Egress actions are needed by the agent-driven EKS
+    chapter, which creates its own cluster and security group.
+  ACAT bosco/non-ecr-docker-image (hermes/Dockerfile, spark-s3/Dockerfile, high):
+    the two base images exist only on Docker Hub (checked 2026-12-07: not on
+    public.ecr.aws, not on ghcr.io). The Dockerfiles now take BASE_IMAGE with no
+    default, and scripts/build-images.sh first copies the upstream image into
+    your own ECR repository and builds from that copy. Whether the scanner
+    accepts this is not known until the next scan.
+  ACAT guru/External3PDownload (scripts/build-on-ec2.sh, low): downloads the
+    pinned hermes-webui release tag from GitHub at deploy time; it is third-party
+    code, listed in README.
+Checkov findings that are not in the Holmes report and were left as they are
+  (hardening for real use): CKV_AWS_91/131/103 (ALB logs, HTTPS), CKV2_AWS_20,
+  CKV_AWS_68/310/374, CKV2_AWS_32/47/42 (WAF, failover, geo, response headers),
+  CKV_AWS_51 (ECR tags are mutable because deploy.sh pushes ":latest"),
+  CKV_AWS_336 (agents write to the root file system), CKV_AWS_158 (log group
+  key), CKV_AWS_23/382 (egress for Bedrock, ECR and package downloads),
+  CKV_AWS_288/289/290, CKV2_AWS_11/12, CKV_TF_1 (the EKS module is pinned by
+  registry version 20.31.6), CKV_AWS_394, and the new log bucket's
+  CKV_AWS_144/145, CKV2_AWS_62/64/65 and CKV2_AWS_46.
+Semgrep missing-user (provisioning/Dockerfile): fixed (see above).
+Preflight pattern matches (false positives):
+  10.2.0.0/16 (variables.tf, terraform.tfvars.example, build-on-ec2.sh) is the
+    default CIDR of the VPC this sample creates (private range, not a real
+    network of ours).
+  "password" / "token" strings (auth_router.py, tenants.py, app.js,
+    terraform.tfvars.example) are variable names, a randomly generated value or
+    the placeholder <choose-a-strong-password>; no real credential is stored.
+
+RUN-TIME CHECK (one run, 2026-12-05, ap-south-1, slot_count = 2)
+Deployed with scripts/deploy-infra.sh and scripts/deploy.sh (through AWS
+CodeBuild), exercised the portal, OpenClaw and Hermes through their HTTP
+interfaces, then destroyed everything with scripts/deploy-infra.sh destroy.
+Findings from that run, all fixed in this tree:
+- destroy failed on a fresh checkout (no terraform init first): init added.
+- The temporary build host could fail on one instance type (no capacity in the
+  Availability Zone): deploy.sh now tries several Graviton types.
+- The AWS account had VPC Block Public Access turned on in that Region. It
+  blocks creation of the CloudFront VPC origin; a temporary per-VPC exclusion
+  was added for the test and removed afterwards (documented in README).
+The Block Public Access exclusion used for the test is a test-environment
+change, not part of this sample.
+
+SECOND RUN (2026-12-07, ap-south-1, commit e6896f8, after the Holmes scan fixes)
+Applied 164 resources in one go with the customer managed key, the CloudFront
+log bucket and the narrowed IAM policies. The temporary build host could not
+start on t4g.medium or t4g.large (no capacity) and started on m7g.large through
+the fallback list. All five ECS services reached 1/1. Through CloudFront: portal
+health, "/" (default root object) and "/index.html" returned 200; an administrator
+login, the slot list (DynamoDB read through the key) and a user registration with
+slot assignment (DynamoDB write) worked; the OpenClaw Control UI returned 200 and
+OpenClaw answered a chat request through Amazon Bedrock; Hermes answered "5" to
+"2+3". The key was Enabled / CUSTOMER and used by DynamoDB, EFS and ECR. A
+headless browser ran the final page against that backend: a user name containing
+HTML is shown as text, nothing ran. The stack was then destroyed again.
+
+NOT TESTED / NOT COVERED
+- The Spark data-analysis scenario, the Feishu integration and the Cognito
+  sign-in flow were not run.
+- Second test deployment (2026-12-07): CloudFront delivered no access log files
+  while it was up (the bucket was empty when checked, delivery can lag); the
+  image built by scripts/build-images.sh from the mirrored base images was built
+  and pushed but not started; the narrowed EKS and S3 permissions of the agent
+  task roles were not exercised (no agent used them).
+- No unit tests exist for the provisioning service.
+- Not scanned: the third-party images and the downloaded Hermes Web UI.
+- Not an assessment of OpenClaw or Hermes themselves.

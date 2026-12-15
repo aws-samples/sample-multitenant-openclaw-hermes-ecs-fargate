@@ -1,0 +1,14 @@
+# Copy to terraform.tfvars (git-ignored) and edit.
+aws_region   = "us-east-1"
+project_name = "mt-openclaw-hermes-ecs"
+vpc_cidr     = "10.2.0.0/16"
+slot_count   = 2
+
+# Container images. Both must provide linux/arm64 (Fargate Graviton).
+# Defaults are the upstream images this sample was tested with. For the Spark
+# scenario build hermes/Dockerfile (scripts/build-images.sh) and use that image.
+openclaw_image = "ghcr.io/openclaw/openclaw:2026.4.21"
+hermes_image   = "docker.io/nousresearch/hermes-agent:v2026.4.23"
+
+# Required. Replace with your own value; do not commit terraform.tfvars.
+admin_password = "<choose-a-strong-password>"
